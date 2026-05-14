@@ -8,6 +8,7 @@
     "server": "node server/server.cjs",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
+    "check": "npm run lint && npm run build && npm run compile",
     "preview": "vite preview",
     "compile": "hardhat compile",
     "deploy:will": "hardhat run scripts/deploy.js --network localhost",

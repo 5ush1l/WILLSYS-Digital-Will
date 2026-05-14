@@ -34,8 +34,27 @@ export interface Rule {
     release: string;
 }
 
+export interface AuditEvent {
+    id: string;
+    action: string;
+    severity: 'info' | 'warning' | 'critical';
+    details?: string;
+    timestamp: string;
+}
+
+export interface SecurityFinding {
+    id: string;
+    label: string;
+    detail: string;
+    status: 'pass' | 'warning' | 'fail';
+    severity: 'low' | 'medium' | 'high' | 'critical';
+}
+
+export type ApiStatus = 'checking' | 'online' | 'offline';
+
 export type AppView =
     | 'dashboard'
+    | 'security'
     | 'will-type'
     | 'document'
     | 'assets'
@@ -73,4 +92,5 @@ export interface WillState {
     lastPing?: number;
     rules?: Rule[];
     txHash?: string;
+    auditLog?: AuditEvent[];
 }

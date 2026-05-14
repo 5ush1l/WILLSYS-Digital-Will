@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ethers } from 'ethers';
 import {
   Wallet,
@@ -27,10 +27,14 @@ import {
   X,
   LogOut,
   Check,
-  Save
+  Save,
+  Server,
+  Download,
+  KeyRound,
+  ShieldAlert
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import type { AppView, Asset, Beneficiary, DocumentData, WillState } from './types';
+import type { ApiStatus, AppView, Asset, AuditEvent, Beneficiary, DocumentData, SecurityFinding, WillState } from './types';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import DocumentUpload from './components/DocumentUpload';
@@ -85,6 +89,91 @@ function getWalletErrorCode(error: unknown) {
   return undefined;
 }
 
+function isEthereumAddress(address: string) {
+  return ethers.isAddress(address.trim());
+}
+
+function createAuditEvent(action: string, severity: AuditEvent['severity'] = 'info', details?: string): AuditEvent {
+  return {
+    id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+    action,
+    severity,
+    details,
+    timestamp: new Date().toISOString()
+  };
+}
+
+function buildSecurityFindings(state: WillState, userAddress: string, apiStatus: ApiStatus): SecurityFinding[] {
+  const documentHashes = getUploadedDocumentHashes(state.documentData);
+  const allocationTotal = state.beneficiaries.reduce((sum, beneficiary) => sum + beneficiary.allocation, 0);
+  const invalidBeneficiaries = state.beneficiaries.filter((beneficiary) => !isEthereumAddress(beneficiary.address));
+  const invalidDocumentHashes = documentHashes.filter((hash) => !/^0x[0-9a-fA-F]{64}$/.test(hash));
+  const hasWillSysAddress = Boolean(CONTRACT_ADDRESSES.willSys && isEthereumAddress(CONTRACT_ADDRESSES.willSys));
+
+  return [
+    {
+      id: 'wallet',
+      label: 'Wallet Identity',
+      detail: userAddress && isEthereumAddress(userAddress) ? 'Connected wallet address is valid.' : 'Connect a valid wallet before saving or deployment.',
+      status: userAddress && isEthereumAddress(userAddress) ? 'pass' : 'fail',
+      severity: 'critical'
+    },
+    {
+      id: 'documents',
+      label: 'Document Integrity',
+      detail: documentHashes.length > 0 && invalidDocumentHashes.length === 0 ? `${documentHashes.length} document hash value(s) are ready for blockchain anchoring.` : 'Upload documents so the will has valid bytes32 evidence hashes.',
+      status: documentHashes.length > 0 && invalidDocumentHashes.length === 0 ? 'pass' : 'fail',
+      severity: 'high'
+    },
+    {
+      id: 'beneficiaries',
+      label: 'Beneficiary Controls',
+      detail: allocationTotal === 100 && invalidBeneficiaries.length === 0 ? 'Beneficiary allocation totals 100% and all wallet addresses are valid.' : 'Beneficiaries must use valid wallet addresses and total exactly 100%.',
+      status: allocationTotal === 100 && invalidBeneficiaries.length === 0 ? 'pass' : 'fail',
+      severity: 'critical'
+    },
+    {
+      id: 'contracts',
+      label: 'Contract Configuration',
+      detail: hasWillSysAddress ? 'WillSys contract address is configured and valid.' : 'Set VITE_WILLSYS_ADDRESS in the environment before real deployment.',
+      status: hasWillSysAddress ? 'pass' : 'fail',
+      severity: 'critical'
+    },
+    {
+      id: 'account-recovery',
+      label: 'Account Recovery',
+      detail: state.is2FAEnabled && state.isBiometricsEnabled ? 'Two-factor confirmation and biometric recovery are enabled.' : 'Enable two-factor confirmation and biometric recovery for stronger operational security.',
+      status: state.is2FAEnabled && state.isBiometricsEnabled ? 'pass' : 'warning',
+      severity: 'medium'
+    },
+    {
+      id: 'api',
+      label: 'Backend Availability',
+      detail: apiStatus === 'online' ? 'Document hashing and save API is reachable.' : apiStatus === 'checking' ? 'Checking document API health.' : 'Document API is offline. Saves and uploads will fail until it is running.',
+      status: apiStatus === 'online' ? 'pass' : apiStatus === 'checking' ? 'warning' : 'fail',
+      severity: apiStatus === 'offline' ? 'high' : 'medium'
+    }
+  ];
+}
+
+function calculateSecurityScore(findings: SecurityFinding[]) {
+  const weights: Record<SecurityFinding['severity'], number> = {
+    low: 8,
+    medium: 12,
+    high: 20,
+    critical: 28
+  };
+
+  const total = findings.reduce((sum, finding) => sum + weights[finding.severity], 0);
+  const earned = findings.reduce((sum, finding) => {
+    if (finding.status === 'pass') return sum + weights[finding.severity];
+    if (finding.status === 'warning') return sum + weights[finding.severity] * 0.45;
+    return sum;
+  }, 0);
+
+  return Math.round((earned / total) * 100);
+}
+
 function App() {
   const [walletConnected, setWalletConnected] = useState(false);
   const [userAddress, setUserAddress] = useState('');
@@ -92,6 +181,8 @@ function App() {
   const [simulationStep, setSimulationStep] = useState(0);
   const [activeModal, setActiveModal] = useState<string | null>(null);
   const [isPulseSending, setIsPulseSending] = useState(false);
+  const [apiStatus, setApiStatus] = useState<ApiStatus>('checking');
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const [state, setState] = useState<WillState>({
     assets: [
       { id: '1', name: 'Ethereum (ETH)', type: 'Crypto', address: '0x71C344A86C722CB8C6339185672054D132D53E12', existence: 'intangible', liquidity: 'current', usage: 'operating' },
@@ -112,7 +203,10 @@ function App() {
     willTypeFormData: {},
     documentData: {},
     is2FAEnabled: false,
-    isBiometricsEnabled: false
+    isBiometricsEnabled: false,
+    auditLog: [
+      createAuditEvent('Workspace initialized', 'info', 'Local WILLSYS planning session started.')
+    ]
   });
 
   const [newAsset, setNewAsset] = useState<Omit<Asset, 'id'>>({
@@ -129,9 +223,45 @@ function App() {
   const [isAssetPurposeOpen, setIsAssetPurposeOpen] = useState(false);
 
   const totalAllocation = state.beneficiaries.reduce((acc, b) => acc + b.allocation, 0);
+  const securityFindings = useMemo(() => buildSecurityFindings(state, userAddress, apiStatus), [apiStatus, state, userAddress]);
+  const securityScore = useMemo(() => calculateSecurityScore(securityFindings), [securityFindings]);
+  const blockingFindings = securityFindings.filter((finding) => finding.status === 'fail' && ['high', 'critical'].includes(finding.severity));
+  const isDocumentsDone = getUploadedDocumentHashes(state.documentData).length > 0 || Boolean(state.documentData.uploadedFileName);
+  const isReadyToDeploy = blockingFindings.length === 0 && state.assets.length > 0 && state.beneficiaries.length > 0 && totalAllocation === 100 && isDocumentsDone;
+
+  useEffect(() => {
+    let isMounted = true;
+
+    fetch(`${API_BASE_URL}/api/health`)
+      .then((response) => {
+        if (!response.ok) throw new Error('API health check failed');
+        return response.json();
+      })
+      .then(() => {
+        if (isMounted) setApiStatus('online');
+      })
+      .catch(() => {
+        if (isMounted) setApiStatus('offline');
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const appendAuditEvent = (event: AuditEvent) => {
+    setState(prev => ({
+      ...prev,
+      auditLog: [event, ...(prev.auditLog || [])].slice(0, 50)
+    }));
+  };
 
   const saveWillToBackend = async (currentState: WillState) => {
-    if (!userAddress) return;
+    if (!userAddress) {
+      alert("Connect your wallet before saving progress.");
+      return false;
+    }
+
     try {
       const response = await fetch(`${API_BASE_URL}/api/save-will`, {
         method: 'POST',
@@ -145,16 +275,32 @@ function App() {
         }),
       });
       if (response.ok) {
+        const savedAt = new Date().toLocaleString();
+        setLastSavedAt(savedAt);
+        appendAuditEvent(createAuditEvent('Progress saved', 'info', `Backend accepted the latest will snapshot at ${savedAt}.`));
         console.log("Will data successfully saved to backend");
+        return true;
       }
+      const details = await response.json().catch(() => null);
+      console.error("Backend rejected save request:", details);
+      alert("Save failed. Please review beneficiary addresses, document hashes, and API status.");
     } catch (error) {
       console.error("Failed to save will to backend:", error);
+      alert("Save failed. Start the backend server and try again.");
     }
+
+    return false;
   };
 
   const handleDeploy = async () => {
     if (!walletConnected || !userAddress) {
       alert("Please connect your wallet first.");
+      return;
+    }
+
+    if (!isReadyToDeploy) {
+      alert(`Deployment blocked by security checks:\n${blockingFindings.map((finding) => `- ${finding.label}`).join('\n')}`);
+      appendAuditEvent(createAuditEvent('Deployment blocked', 'critical', 'Security Center prevented deployment because required controls were not complete.'));
       return;
     }
 
@@ -172,6 +318,10 @@ function App() {
 
       const provider = new ethers.BrowserProvider(window.ethereum);
       const signer = await provider.getSigner();
+
+      if (state.is2FAEnabled) {
+        await signer.signMessage(`WILLSYS deployment approval\nWallet: ${userAddress}\nWill type: ${state.willType}\nTimestamp: ${new Date().toISOString()}`);
+      }
 
       const willSysAbi = [
         "function deployWill(string calldata _willType, bytes32 _documentHash) external"
@@ -200,6 +350,7 @@ function App() {
       };
       setState(newState);
       await saveWillToBackend(newState);
+      appendAuditEvent(createAuditEvent('Will deployed', 'critical', `Deployment transaction confirmed: ${receipt.hash}`));
       setActiveModal('deployment-success');
     } catch (error) {
       console.error("Blockchain Deployment Error:", error);
@@ -223,6 +374,7 @@ function App() {
           willTypeFormData: savedWill.willTypeFormData || prev.willTypeFormData,
           is2FAEnabled: savedWill.is2FAEnabled ?? prev.is2FAEnabled,
           isBiometricsEnabled: savedWill.isBiometricsEnabled ?? prev.isBiometricsEnabled,
+          auditLog: savedWill.auditLog || prev.auditLog,
           documentData: {
             ...prev.documentData,
             uploadedHashes: savedWill.documentHashes || []
@@ -258,6 +410,7 @@ function App() {
 
           setUserAddress(address);
           setWalletConnected(true);
+          appendAuditEvent(createAuditEvent('Wallet connected', 'info', `Connected ${address.slice(0, 6)}...${address.slice(-4)}.`));
 
           await loadUserWill(address);
         }
@@ -270,6 +423,7 @@ function App() {
             const address = await signer.getAddress();
             setUserAddress(address);
             setWalletConnected(true);
+            appendAuditEvent(createAuditEvent('Wallet connected', 'info', `Connected ${address.slice(0, 6)}...${address.slice(-4)}.`));
             await loadUserWill(address);
           }
         } catch (retryError: unknown) {
@@ -299,53 +453,101 @@ function App() {
     setIsPulseSending(true);
     setTimeout(() => {
       setState(prev => ({ ...prev, lastPing: Date.now() }));
+      appendAuditEvent(createAuditEvent('Heartbeat pulse recorded', 'info', 'Owner activity timestamp was refreshed locally.'));
       setIsPulseSending(false);
     }, 1500);
   };
 
   const addAsset = () => {
-    if (newAsset.name && newAsset.address) {
-      setState(prev => ({
-        ...prev,
-        assets: [...prev.assets, { ...newAsset, id: Date.now().toString() }]
-      }));
-      setNewAsset({
-        name: '',
-        type: 'Crypto',
-        address: '',
-        existence: 'intangible',
-        liquidity: 'current',
-        usage: 'non-operating'
-      });
+    const requiresWalletAddress = ['Crypto', 'NFTs', 'Hardware Wallets'].includes(newAsset.type);
+
+    if (!newAsset.name.trim() || !newAsset.address.trim()) {
+      alert("Add an asset name and details before saving.");
+      return;
     }
+
+    if (requiresWalletAddress && !isEthereumAddress(newAsset.address)) {
+      alert("Crypto, NFT, and hardware wallet assets must use a valid Ethereum address.");
+      return;
+    }
+
+    setState(prev => ({
+      ...prev,
+      assets: [...prev.assets, { ...newAsset, id: Date.now().toString() }],
+      auditLog: [
+        createAuditEvent('Asset registered', 'info', `${newAsset.name} was added to the estate inventory.`),
+        ...(prev.auditLog || [])
+      ].slice(0, 50)
+    }));
+    setNewAsset({
+      name: '',
+      type: 'Crypto',
+      address: '',
+      existence: 'intangible',
+      liquidity: 'current',
+      usage: 'non-operating'
+    });
   };
 
   const removeAsset = (id: string) => {
     setState(prev => ({
       ...prev,
-      assets: prev.assets.filter(a => a.id !== id)
+      assets: prev.assets.filter(a => a.id !== id),
+      auditLog: [
+        createAuditEvent('Asset removed', 'warning', 'An asset was removed from the estate inventory.'),
+        ...(prev.auditLog || [])
+      ].slice(0, 50)
     }));
   };
 
   const addBeneficiary = () => {
-    if (newBeneficiary.name && newBeneficiary.address && newBeneficiary.allocation > 0) {
-      setState(prev => ({
-        ...prev,
-        beneficiaries: [...prev.beneficiaries, { ...newBeneficiary, id: Date.now().toString() }]
-      }));
-      setNewBeneficiary({ name: '', address: '', allocation: 0, zkpEnabled: false });
+    const nextAllocation = totalAllocation + newBeneficiary.allocation;
+
+    if (!newBeneficiary.name.trim() || !newBeneficiary.address.trim() || newBeneficiary.allocation <= 0) {
+      alert("Add a beneficiary name, wallet address, and allocation greater than 0%.");
+      return;
     }
+
+    if (!isEthereumAddress(newBeneficiary.address)) {
+      alert("Beneficiary wallet address is not a valid Ethereum address.");
+      return;
+    }
+
+    if (state.beneficiaries.some((beneficiary) => beneficiary.address.toLowerCase() === newBeneficiary.address.toLowerCase())) {
+      alert("This beneficiary wallet is already listed.");
+      return;
+    }
+
+    if (nextAllocation > 100) {
+      alert(`Allocation cannot exceed 100%. Remaining allocation is ${100 - totalAllocation}%.`);
+      return;
+    }
+
+    setState(prev => ({
+      ...prev,
+      beneficiaries: [...prev.beneficiaries, { ...newBeneficiary, id: Date.now().toString() }],
+      auditLog: [
+        createAuditEvent('Beneficiary added', 'critical', `${newBeneficiary.name} was added with ${newBeneficiary.allocation}% allocation.`),
+        ...(prev.auditLog || [])
+      ].slice(0, 50)
+    }));
+    setNewBeneficiary({ name: '', address: '', allocation: 0, zkpEnabled: false });
   };
 
   const removeBeneficiary = (id: string) => {
     setState(prev => ({
       ...prev,
-      beneficiaries: prev.beneficiaries.filter(b => b.id !== id)
+      beneficiaries: prev.beneficiaries.filter(b => b.id !== id),
+      auditLog: [
+        createAuditEvent('Beneficiary removed', 'critical', 'A beneficiary was removed from the will plan.'),
+        ...(prev.auditLog || [])
+      ].slice(0, 50)
     }));
   };
 
   const toggle2FA = () => {
     setState(prev => ({ ...prev, is2FAEnabled: !prev.is2FAEnabled }));
+    appendAuditEvent(createAuditEvent(state.is2FAEnabled ? 'Two-factor disabled' : 'Two-factor enabled', state.is2FAEnabled ? 'warning' : 'critical'));
     alert(state.is2FAEnabled ? "Two-Factor Authentication Disabled" : "Two-Factor Authentication Enabled Successfully!");
   };
 
@@ -354,12 +556,37 @@ function App() {
       alert("Scanning Biometrics... Please wait.");
       setTimeout(() => {
         setState(prev => ({ ...prev, isBiometricsEnabled: true }));
+        appendAuditEvent(createAuditEvent('Biometric recovery enabled', 'critical', 'Biometric recovery simulation completed.'));
         alert("Biometric Fingerprint registered successfully!");
       }, 2000);
     } else {
       setState(prev => ({ ...prev, isBiometricsEnabled: false }));
+      appendAuditEvent(createAuditEvent('Biometric recovery disabled', 'warning'));
       alert("Biometric Recovery Disabled");
     }
+  };
+
+  const exportRecoveryKit = () => {
+    const recoveryKit = {
+      generatedAt: new Date().toISOString(),
+      ownerWallet: userAddress,
+      willType: state.willType,
+      status: state.status,
+      documentHashes: getUploadedDocumentHashes(state.documentData),
+      assets: state.assets.map(({ id, name, type, existence, liquidity, usage }) => ({ id, name, type, existence, liquidity, usage })),
+      beneficiaries: state.beneficiaries.map(({ id, name, allocation, zkpEnabled }) => ({ id, name, allocation, zkpEnabled })),
+      securityScore,
+      findings: securityFindings,
+      note: 'This recovery kit never includes private keys or seed phrases.'
+    };
+    const blob = new Blob([JSON.stringify(recoveryKit, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `willsys-recovery-kit-${new Date().toISOString().slice(0, 10)}.json`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+    appendAuditEvent(createAuditEvent('Recovery kit exported', 'warning', 'A no-private-key recovery kit was generated for offline safekeeping.'));
   };
 
   if (!walletConnected) {
@@ -446,6 +673,7 @@ function App() {
 
         <nav className="space-y-2 flex-grow">
           <SidebarItem icon={TrendingUp} label="Dashboard" id="dashboard" active={view === 'dashboard'} />
+          <SidebarItem icon={ShieldAlert} label="Security Center" id="security" active={view === 'security'} />
           <SidebarItem icon={FileText} label="Will Type" id="will-type" active={view === 'will-type'} />
           <SidebarItem icon={FileSignature} label="Will Document" id="document" active={view === 'document'} />
           <SidebarItem icon={Coins} label="Asset Management" id="assets" active={view === 'assets'} />
@@ -459,14 +687,15 @@ function App() {
 
         <div className="mt-auto space-y-4">
           <button
-            onClick={() => {
-              saveWillToBackend(state);
-              alert("Progress saved to server!");
+            onClick={async () => {
+              const didSave = await saveWillToBackend(state);
+              if (didSave) alert("Progress saved to server!");
             }}
             className="w-full py-3 bg-white/5 hover:bg-white/10 border border-white/10 rounded-xl text-white font-bold text-sm transition-all flex items-center justify-center gap-2"
           >
             <Save className="w-4 h-4 text-primary-400" /> Save Progress
           </button>
+          {lastSavedAt && <p className="text-[11px] text-slate-500 text-center">Last saved {lastSavedAt}</p>}
 
           <div className="glass p-4 rounded-xl space-y-3">
             <div className="flex items-center justify-between">
@@ -492,6 +721,106 @@ function App() {
 
       {/* Main Content */}
       <main className="flex-grow p-8 max-w-7xl mx-auto w-full">
+        {view === 'security' && (
+          <div className="space-y-8 animate-fade-in">
+            <div className="flex flex-col md:flex-row justify-between gap-4 md:items-end">
+              <div>
+                <h2 className="text-3xl font-bold text-white">Security Center</h2>
+                <p className="text-slate-400">Review operational readiness, backend availability, identity controls, and audit history.</p>
+              </div>
+              <div className="flex gap-3">
+                <button
+                  onClick={exportRecoveryKit}
+                  className="px-5 py-3 bg-white text-slate-900 rounded-xl font-bold transition-colors hover:bg-slate-200 flex items-center gap-2"
+                >
+                  <Download className="w-4 h-4" /> Export Kit
+                </button>
+                <button
+                  onClick={() => saveWillToBackend(state)}
+                  className="px-5 py-3 bg-primary-500 hover:bg-primary-600 text-white rounded-xl font-bold transition-colors flex items-center gap-2"
+                >
+                  <Save className="w-4 h-4" /> Save Snapshot
+                </button>
+              </div>
+            </div>
+
+            <div className="grid lg:grid-cols-[0.8fr_1.2fr] gap-6">
+              <div className="glass p-8 rounded-3xl border border-white/5 space-y-6">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-xs font-bold text-slate-500 uppercase tracking-widest">Readiness Score</p>
+                    <p className={cn("text-6xl font-black mt-2", securityScore >= 85 ? "text-green-400" : securityScore >= 65 ? "text-yellow-400" : "text-red-400")}>{securityScore}</p>
+                  </div>
+                  <div className={cn(
+                    "w-20 h-20 rounded-full border flex items-center justify-center",
+                    securityScore >= 85 ? "bg-green-500/10 border-green-500/30 text-green-400" : securityScore >= 65 ? "bg-yellow-500/10 border-yellow-500/30 text-yellow-400" : "bg-red-500/10 border-red-500/30 text-red-400"
+                  )}>
+                    <ShieldCheck className="w-10 h-10" />
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between text-sm">
+                    <span className="text-slate-400 flex items-center gap-2"><Server className="w-4 h-4" /> API</span>
+                    <span className={cn("font-bold uppercase text-xs", apiStatus === 'online' ? "text-green-400" : apiStatus === 'checking' ? "text-yellow-400" : "text-red-400")}>{apiStatus}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-sm">
+                    <span className="text-slate-400 flex items-center gap-2"><KeyRound className="w-4 h-4" /> Document Hashes</span>
+                    <span className="font-bold text-white">{getUploadedDocumentHashes(state.documentData).length}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-sm">
+                    <span className="text-slate-400 flex items-center gap-2"><Users className="w-4 h-4" /> Allocation</span>
+                    <span className={cn("font-bold", totalAllocation === 100 ? "text-green-400" : "text-yellow-400")}>{totalAllocation}%</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid md:grid-cols-2 gap-4">
+                {securityFindings.map((finding) => (
+                  <div key={finding.id} className={cn(
+                    "glass p-5 rounded-2xl border space-y-3",
+                    finding.status === 'pass' ? "border-green-500/20 bg-green-500/5" : finding.status === 'warning' ? "border-yellow-500/20 bg-yellow-500/5" : "border-red-500/20 bg-red-500/5"
+                  )}>
+                    <div className="flex items-center justify-between gap-3">
+                      <h3 className="font-bold text-white">{finding.label}</h3>
+                      <span className={cn(
+                        "text-[10px] font-black uppercase tracking-widest px-2 py-1 rounded-full border",
+                        finding.status === 'pass' ? "text-green-400 border-green-500/20 bg-green-500/10" : finding.status === 'warning' ? "text-yellow-400 border-yellow-500/20 bg-yellow-500/10" : "text-red-400 border-red-500/20 bg-red-500/10"
+                      )}>{finding.status}</span>
+                    </div>
+                    <p className="text-sm text-slate-400 leading-relaxed">{finding.detail}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="glass p-8 rounded-3xl border border-white/5 space-y-5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xl font-bold text-white">Immutable-Style Audit Trail</h3>
+                <span className="text-xs text-slate-500 uppercase font-bold tracking-widest">{state.auditLog?.length || 0} events</span>
+              </div>
+              <div className="space-y-3 max-h-[360px] overflow-y-auto pr-2">
+                {(state.auditLog || []).length === 0 && <p className="text-sm text-slate-500">No audit events recorded yet.</p>}
+                {(state.auditLog || []).map((event) => (
+                  <div key={event.id} className="flex gap-4 p-4 bg-white/5 rounded-2xl border border-white/5">
+                    <div className={cn(
+                      "w-10 h-10 rounded-xl flex items-center justify-center shrink-0",
+                      event.severity === 'critical' ? "bg-red-500/10 text-red-400" : event.severity === 'warning' ? "bg-yellow-500/10 text-yellow-400" : "bg-primary-500/10 text-primary-400"
+                    )}>
+                      <Activity className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-bold text-white">{event.action}</p>
+                      {event.details && <p className="text-sm text-slate-400 mt-1">{event.details}</p>}
+                      <p className="text-xs text-slate-600 mt-2">{new Date(event.timestamp).toLocaleString()}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
         {view === 'user-profile' && (
           <div className="space-y-8 animate-fade-in">
             <div className="flex justify-between items-end">
@@ -618,7 +947,7 @@ function App() {
               </div>
 
               {/* Main Stats */}
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
                 <div className="glass p-6 rounded-3xl border border-white/5 flex flex-col justify-center">
                   <span className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-1 flex items-center gap-2"><Coins className="w-4 h-4" /> Total Assets</span>
                   <span className="text-4xl font-black text-white">{state.assets.length}</span>
@@ -627,6 +956,10 @@ function App() {
                   <span className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-1 flex items-center gap-2"><Users className="w-4 h-4" /> Beneficiaries</span>
                   <span className="text-4xl font-black text-white">{state.beneficiaries.length}</span>
                 </div>
+                <button onClick={() => setView('security')} className="glass p-6 rounded-3xl border border-white/5 flex flex-col justify-center text-left hover:border-primary-500/30 transition-colors">
+                  <span className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-1 flex items-center gap-2"><ShieldAlert className="w-4 h-4" /> Security Score</span>
+                  <span className={cn("text-4xl font-black", securityScore >= 85 ? "text-green-400" : securityScore >= 65 ? "text-yellow-400" : "text-red-400")}>{securityScore}</span>
+                </button>
                 <div className="glass p-6 rounded-3xl border border-white/5 flex flex-col justify-center col-span-2 md:col-span-2">
                   <span className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-2 flex items-center gap-2"><History className="w-4 h-4" /> Blockchain Transaction Hash</span>
                   {state.status === 'deployed' ? (
@@ -1462,12 +1795,11 @@ function App() {
 
         {view === 'deploy' && (() => {
           const isWillTypeDone = !!state.willType;
-          const isDocumentsDone = Object.keys(state.documentData).length > 0 || !!state.documentData?.uploadedFileName;
           const isAssetsBeneficiariesDone = state.assets.length > 0 && state.beneficiaries.length > 0 && totalAllocation === 100;
+          const areSecurityChecksDone = blockingFindings.length === 0;
 
-          const completedStepsCount = [isWillTypeDone, isDocumentsDone, isAssetsBeneficiariesDone].filter(Boolean).length;
-          const progressPercentage = (completedStepsCount / 3) * 100;
-          const isReadyToDeploy = completedStepsCount === 3;
+          const completedStepsCount = [isWillTypeDone, isDocumentsDone, isAssetsBeneficiariesDone, areSecurityChecksDone].filter(Boolean).length;
+          const progressPercentage = (completedStepsCount / 4) * 100;
 
           return (
             <div className="max-w-3xl mx-auto space-y-10 py-8 animate-fade-in">
@@ -1532,6 +1864,19 @@ function App() {
                     </div>
                   </div>
                   {isAssetsBeneficiariesDone ? <CheckCircle2 className="w-8 h-8 text-green-400" /> : <button onClick={() => setView('assets')} className="text-sm font-bold text-primary-400 hover:underline">Complete</button>}
+                </div>
+
+                <div className={cn("glass p-6 rounded-2xl border flex items-center justify-between transition-colors", areSecurityChecksDone ? "border-green-500/30 bg-green-500/5 shadow-[0_0_15px_rgba(34,197,94,0.05)]" : "border-red-500/30 bg-red-500/5")}>
+                  <div className="flex items-center gap-5">
+                    <div className={cn("w-12 h-12 rounded-full flex items-center justify-center", areSecurityChecksDone ? "bg-green-500/20 text-green-400" : "bg-red-500/20 text-red-400")}>
+                      <ShieldAlert className="w-6 h-6" />
+                    </div>
+                    <div>
+                      <h4 className="font-bold text-white text-lg">4. Security Gate</h4>
+                      <p className="text-sm text-slate-400">{areSecurityChecksDone ? `Security score ${securityScore}/100` : `${blockingFindings.length} blocking issue(s) require attention`}</p>
+                    </div>
+                  </div>
+                  {areSecurityChecksDone ? <CheckCircle2 className="w-8 h-8 text-green-400" /> : <button onClick={() => setView('security')} className="text-sm font-bold text-red-400 hover:underline">Review</button>}
                 </div>
               </div>
 
